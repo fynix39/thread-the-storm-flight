@@ -3,17 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Thread the Storm — every gate you thread pushes the typhoon back</title>
+<title>THREAD THE STORM — every gate you thread pushes the typhoon back; miss one and it eats the runway (36 sorties, 8 islands, 5 aircraft)</title>
 <style>
-  html, body { margin: 0; padding: 0; background: #0d2739; height: 100%; overflow: hidden; }
-  body { display: flex; align-items: center; justify-content: center;
-         font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
-  #game { width: min(100vw, calc(100vh * 8 / 3)); aspect-ratio: 8 / 3; display: block;
-          box-shadow: 0 18px 60px rgba(0,0,0,0.55); cursor: crosshair; }
+  html, body { margin: 0; padding: 0; background: #07263c; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
+  canvas { width: min(100vw, calc(100vh * 1280 / 480)); height: auto; display: block;
+           box-shadow: 0 18px 60px rgba(0,0,0,0.55); touch-action: none; }
 </style>
 </head>
 <body>
-<canvas id="game" width="1280" height="480"></canvas>
+<canvas id="game" width="1280" height="480" aria-label="Thread the Storm flight game"></canvas>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

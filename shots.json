@@ -1,1 +1,10 @@
-[{"name":"1-cover-gate.jpg","query":"?shot=cover&seed=7"},{"name":"2-vesper-storm.jpg","query":"?shot=storm&seed=11"},{"name":"3-final-approach.jpg","query":"?shot=landing&seed=4"},{"name":"4-hangar.jpg","query":"?shot=hangar&seed=1"}]
+{
+  "shots": [
+    { "file": "screenshots/1-cover-gate.jpg", "url": "game/index.html?shot=cover", "note": "Sortie 24/36, gate 5 threaded, Vesper pushed back, island terrain fills frame" },
+    { "file": "screenshots/2-vesper-storm.jpg", "url": "game/index.html?shot=storm", "note": "Sortie 35/36, Vesper storm wall 5.5 NM with rain shaft" },
+    { "file": "screenshots/3-final-approach.jpg", "url": "game/index.html?shot=approach", "note": "Final approach to Hollow Island Crater Strip under 96 kt" },
+    { "file": "screenshots/4-hangar.jpg", "url": "game/index.html?shot=hangar", "note": "Hangar: 5 aircraft, 6 refits" }
+  ],
+  "viewport": [1280, 480],
+  "method": "Chrome headless render; autopilot flies the real flight model to each moment"
+}

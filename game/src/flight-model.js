@@ -1,197 +1,170 @@
-// Thread the Storm — flight model. Pure simulation, no DOM: the same
-// step() flies the player's plane, the autopilot in the screenshot rig,
-// and the headless landing test. Units: metres, seconds, m/s, radians.
-import { AIRCRAFT, SORTIES, buildCourse } from './archipelago-data.js';
+// flight-model.js — pure flight physics + sortie state + autopilot.
+// No DOM: the same stepFlight flies the player, the autopilot test in
+// Node, and the screenshot flights. Bank is turning; pitch trades
+// speed for altitude; throttle, fuel, stall, crosswind and gusts bite.
+import { AIRCRAFT, ISLANDS, SORTIES, buildRoute } from './archipelago-data.js';
 
-export const KT = 0.514444; // m/s per knot
-export const LANDING_MAX_KT = 96;
+export const KT = 1.94384; // m/s -> knots
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+export function angleWrap(a) { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; }
 
-export function newFlight(sortieIndex, seed, aircraftIndex = 0, refits = []) {
+export function createSortieState(sortieIndex, aircraftIndex = 0, opts = {}) {
   const sortie = SORTIES[sortieIndex];
   const plane = AIRCRAFT[aircraftIndex];
-  const course = buildCourse(sortieIndex, seed);
-  const has = (id) => refits.includes(id);
+  const route = buildRoute(sortie);
+  const A = ISLANDS[sortie.from];
+  const heading = Math.atan2(route.gates[0].y - A.y, route.gates[0].x - A.x);
   return {
-    sortieIndex, seed, plane, sortie, course,
-    x: course.start.x, y: course.start.y, alt: course.start.alt,
-    heading: course.start.heading, speed: plane.cruise * 0.92,
-    bank: 0, pitch: 0, vspeed: 0, throttle: 0.72,
-    fuel: plane.fuel * (has('tanks') ? 1.35 : 1),
-    fuelMax: plane.fuel * (has('tanks') ? 1.35 : 1),
-    stallSpeed: (plane.stall - (has('flaps') ? 2 : 0)) * KT,
-    powerMul: has('turbo') ? 1.18 : 1,
-    cargoKg: sortie.cargo,
-    gateIndex: 0, gatesThreaded: 0, gatesMissed: 0,
-    vesperNM: sortie.vesper, combo: 0, bestCombo: 0,
-    score: 0, time: 0, state: 'flying', // flying | landed | crashed | storm | dry
-    lastEvent: '', eventTime: -99, radioKey: 'start', radioTime: 0,
-    gustPhase: seed * 1.7, windKt: sortie.wind,
-    touchdownKt: 0, minAlt: 9999,
+    sortie, sortieIndex, plane, route,
+    x: A.x - Math.cos(heading) * 400, y: A.y - Math.sin(heading) * 400,
+    altFt: 1150, heading, bank: 0, pitch: 0,
+    speed: plane.cruise * 0.92, throttle: 0.82,
+    fuel: plane.fuel * (opts.longTanks ? 1.3 : 1),
+    gateIndex: 0, gatesThreaded: 0, gatesMissed: 0, combo: 0,
+    score: opts.careerScore || 0, time: 0,
+    stormNm: sortie.stormNm, deadline: sortie.deadlineSec,
+    phase: 'gates', // gates -> approach -> final -> landed | crashed
+    event: '', eventT: -99, radio: '', radioWho: 'Mara Voss', radioT: -99,
+    windDir: heading + 1.2, touchdownKt: 0, stall: false,
+    seed: sortie.seed,
   };
 }
 
-const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-export function angleWrap(a) {
-  while (a > Math.PI) a -= Math.PI * 2;
-  while (a < -Math.PI) a += Math.PI * 2;
-  return a;
-}
+function setEvent(st, text) { st.event = text; st.eventT = st.time; }
+function setRadio(st, who, text) { st.radioWho = who; st.radio = text; st.radioT = st.time; }
 
-// input: { bankTarget (-1..1), pitchTarget (-1..1, + = climb), throttleDelta }
-export function stepFlight(f, input, dt) {
-  if (f.state !== 'flying') return f;
-  f.time += dt;
-  const heavy = 1 + f.cargoKg / 1400; // cargo weight dulls everything a little
-  const bankMax = 0.62;
-  const bankWanted = clamp(input.bankTarget, -1, 1) * bankMax;
-  f.bank += (bankWanted - f.bank) * Math.min(1, dt * 2.6);
-  const pitchWanted = clamp(input.pitchTarget, -1, 1) * 0.30;
-  f.pitch += (pitchWanted - f.pitch) * Math.min(1, dt * 2.2);
-  f.throttle = clamp(f.throttle + (input.throttleDelta || 0) * dt, 0, 1);
+// input: {bank:-1..1, pitch:-1..1, throttle:-1..1} (throttle is a rate)
+export function stepFlight(st, input, dt) {
+  if (st.phase === 'landed' || st.phase === 'crashed') return st;
+  const plane = st.plane;
+  const cargoFactor = 1 + st.sortie.cargoKg / 1400;
+  st.time += dt;
+  st.phaseT = (st._lastPhase === st.phase ? (st.phaseT || 0) + dt : 0);
+  st._lastPhase = st.phase;
+  if (st.phase === 'final' && st.phaseT > 80) { st.phase = 'approach'; setRadio(st, 'Mara Voss', 'Go around. Climb, breathe, come back at the strip.'); }
+  st.deadline -= dt;
+  st.stormNm = Math.max(0, st.stormNm - dt * 0.0045); // Vesper creeps
 
-  const stalled = f.speed < f.stallSpeed;
-  // Bank turns the plane; a stalled wing barely answers.
-  const turnRate = (9.81 * Math.tan(f.bank)) / Math.max(18, f.speed)
-    * f.plane.turn * (stalled ? 0.35 : 1) / heavy;
-  f.heading = angleWrap(f.heading + turnRate * dt);
+  // Bank -> turn. Heavier cargo, lazier roll.
+  const targetBank = clamp(input.bank, -1, 1) * 0.85;
+  st.bank += (targetBank - st.bank) * Math.min(1, dt * 3.2 / cargoFactor);
+  const turnRate = Math.tan(st.bank) * 9.81 / Math.max(18, st.speed);
+  st.heading = angleWrap(st.heading + turnRate * dt);
 
-  // Pitch trades speed for altitude; throttle and drag settle the rest.
-  const thrust = f.throttle * 15.5 * f.powerMul / heavy;
-  const drag = 0.0038 * f.speed * f.speed + Math.abs(f.bank) * 1.6;
-  const gravityAlong = 9.81 * Math.sin(f.pitch);
-  f.speed = clamp(f.speed + (thrust - drag - gravityAlong) * dt, 8, 115);
+  // Pitch trades speed for altitude; throttle and drag settle speed.
+  st.pitch += (clamp(input.pitch, -1, 1) * 0.30 - st.pitch) * Math.min(1, dt * 2.6);
+  st.throttle = clamp(st.throttle + input.throttle * dt * 0.55, 0, 1);
+  if (st.fuel <= 0) st.throttle = 0;
+  st.fuel = Math.max(0, st.fuel - dt * (0.07 + st.throttle * 0.30));
+  const thrust = st.throttle * plane.climb * 0.52;
+  const drag = ((st.speed - plane.cruise * 0.55) * 0.13 + Math.max(0, st.speed - 34) * 0.11) * cargoFactor; // flap/gear drag bleeds final speed
+  st.speed = clamp(st.speed + (thrust - drag - Math.sin(st.pitch) * 26) * dt, 8, 105);
 
-  const climbCap = f.plane.climb * f.powerMul;
-  let vs = clamp(f.speed * Math.sin(f.pitch) * 1.55, -climbCap * 1.7, climbCap);
-  if (stalled) vs -= (f.stallSpeed - f.speed) * 0.85 + 2.5; // mush and sink
-  f.vspeed += (vs - f.vspeed) * Math.min(1, dt * 1.9);
-  f.alt += f.vspeed * dt;
-  f.minAlt = Math.min(f.minAlt, f.alt);
+  const stallKt = plane.stall + st.sortie.cargoKg / 90;
+  st.stall = st.speed * KT < stallKt;
+  let climbFt = Math.sin(st.pitch) * st.speed * 3.281 * 0.92;
+  if (st.stall) climbFt -= 14; // nose drops, altitude bleeds
+  st.altFt = Math.max(0, st.altFt + climbFt * dt);
 
-  // Crosswind + gusts shove the airframe sideways; crabbing is the cure.
-  const gust = Math.sin(f.time * 0.9 + f.gustPhase) * 0.45
-    + Math.sin(f.time * 2.7 + f.gustPhase * 2) * 0.22;
-  const windMs = f.windKt * KT * (1 + gust * 0.55);
-  const windFrom = f.course.runway.heading + Math.PI / 2; // across the course
-  const vx = Math.cos(f.heading) * f.speed + Math.cos(windFrom) * windMs * 0.38;
-  const vy = Math.sin(f.heading) * f.speed + Math.sin(windFrom) * windMs * 0.38;
-  f.x += vx * dt;
-  f.y += vy * dt;
-  f.gustNow = gust;
+  // Crosswind + deterministic gusts push the ground track sideways.
+  const gust = Math.sin(st.time * 1.7 + st.seed) * st.sortie.gustKt
+             + Math.sin(st.time * 4.3) * st.sortie.gustKt * 0.4;
+  const windMs = (st.sortie.windKt + gust) / KT;
+  const vx = Math.cos(st.heading) * st.speed + Math.cos(st.windDir) * windMs;
+  const vy = Math.sin(st.heading) * st.speed + Math.sin(st.windDir) * windMs;
+  st.x += vx * dt; st.y += vy * dt;
+  st.vsiFpm = climbFt * 60;
 
-  // Fuel: throttle is thirst.
-  f.fuel -= dt * (0.09 + f.throttle * f.throttle * 0.52) * heavy;
-  if (f.fuel <= 0) { f.fuel = 0; f.throttle = 0; }
-
-  // Vesper creeps closer every second. Only threaded gates push it back.
-  f.vesperNM -= dt * 0.0115;
-  if (f.vesperNM <= 0) { f.state = 'storm'; f.lastEvent = 'VESPER TOOK THE RUNWAY'; return f; }
-
-  // Gate threading: generous ring, checked against the next gate only.
-  const gate = f.course.gates[f.gateIndex];
-  if (gate) {
-    const dx = f.x - gate.x, dy = f.y - gate.y;
-    const dist = Math.hypot(dx, dy);
-    const along = dx * Math.cos(f.heading) + dy * Math.sin(f.heading);
-    if (dist < gate.r && Math.abs(f.alt - gate.alt) < 95) {
-      f.gatesThreaded++; f.combo++; f.bestCombo = Math.max(f.bestCombo, f.combo);
-      const push = 0.55 + f.combo * 0.05;
-      f.vesperNM = Math.min(12.9, f.vesperNM + push);
-      f.score += 400 + f.combo * 120;
-      f.lastEvent = `GATE ${f.gateIndex + 1} THREADED — VESPER PUSHED BACK +${push.toFixed(1)} NM`;
-      f.eventTime = f.time; f.radioKey = 'gate'; f.radioTime = f.time;
-      f.gateIndex++;
-    } else if (along > 160 && dist > gate.r && dist < 750) {
-      // Flew past it: Vesper keeps that ground.
-      f.gatesMissed++; f.combo = 0;
-      f.lastEvent = `GATE ${f.gateIndex + 1} MISSED — VESPER KEEPS THE GROUND`;
-      f.eventTime = f.time; f.radioKey = 'miss'; f.radioTime = f.time;
-      f.gateIndex++;
-    }
-  }
-
-  // Landing: over the grass strip, low, slow, roughly aligned.
-  const rw = f.course.runway;
-  const rx = f.x - rw.x, ry = f.y - rw.y;
-  const alongRw = rx * Math.cos(rw.heading) + ry * Math.sin(rw.heading);
-  const acrossRw = -rx * Math.sin(rw.heading) + ry * Math.cos(rw.heading);
-  f.distToStrip = Math.hypot(rx, ry);
-  f.onFinal = f.gateIndex >= f.course.gates.length;
-  if (f.alt <= 2) {
-    f.alt = 0;
-    const kt = f.speed / KT;
-    const aligned = Math.abs(angleWrap(f.heading - rw.heading)) < 0.55;
-    if (Math.abs(alongRw) < rw.length / 2 && Math.abs(acrossRw) < rw.width
-        && kt < LANDING_MAX_KT && aligned && f.vspeed > -7) {
-      f.state = 'landed'; f.touchdownKt = kt;
-      const timeBonus = Math.max(0, Math.round((f.sortie.deadline - f.time) * 12));
-      f.score += 1500 + timeBonus + Math.round(f.fuel * 4)
-        + (f.gatesMissed === 0 ? 1000 : 0);
-      f.lastEvent = `TOUCHDOWN ${kt.toFixed(0)} KT — CARGO DELIVERED`;
-      f.radioKey = 'landed'; f.radioTime = f.time;
+  // Gate threading: pass within the ring (horizontal + altitude window).
+  if (st.phase === 'gates') {
+    const g = st.route.gates[st.gateIndex];
+    const d = Math.hypot(g.x - st.x, g.y - st.y);
+    if (d < g.r && Math.abs(st.altFt - g.altFt) < 430) {
+      st.gatesThreaded++; st.combo++;
+      st.stormNm += 0.8; // every gate pushes the typhoon back
+      st.score += 400 + st.combo * 100;
+      setEvent(st, `GATE ${st.gateIndex + 1} THREADED — VESPER PUSHED BACK +0.8 NM`);
+      if (st.gatesThreaded % 2 === 1) setRadio(st, 'Mara Voss',
+        ['Clean through. The wall flinched — I saw it from the tower.',
+         'Threaded. Vesper just lost ground, keep her coming.',
+         'That gate bought the Reach another breath.'][st.gatesThreaded % 3]);
+      st.gateIndex++;
+      if (st.gateIndex >= st.route.gates.length) { st.phase = 'approach'; setRadio(st, 'Mara Voss', 'Strip in sight. Grass is wet — under 96 knots.'); }
+    } else if (d < g.r * 0.55 && Math.abs(st.altFt - g.altFt) >= 430) {
+      missGate(st);
     } else {
-      f.state = 'crashed';
-      f.lastEvent = kt >= LANDING_MAX_KT ? `TOO FAST — ${kt.toFixed(0)} KT INTO THE FENCE`
-        : 'HARD ARRIVAL — THE GRASS WINS';
+      // Passed abeam the gate without threading it: Vesper keeps ground.
+      const toGate = Math.atan2(g.y - st.y, g.x - st.x);
+      if (d < 260 && Math.abs(angleWrap(toGate - st.heading)) > 1.85) missGate(st);
     }
-    return f;
+  } else if (st.phase === 'approach') {
+    const a = st.route.approach;
+    const ad=Math.hypot(a.x-st.x,a.y-st.y); const aBear=Math.atan2(a.y-st.y,a.x-st.x); if (ad < 750 || (ad<1400 && Math.abs(angleWrap(aBear-st.heading))>1.9)) st.phase='final';
+  } else if (st.phase === 'final') {
+    const t = st.route.touchdown;
+    const d = Math.hypot(t.x - st.x, t.y - st.y);
+    if (st.altFt <= 48 && d < 950) {
+      st.touchdownKt = st.speed * KT;
+      if (st.touchdownKt <= 96 && d < 750) {
+        st.phase = 'landed';
+        st.score += 1200 + Math.max(0, Math.floor(st.deadline)) * 4 + Math.floor(st.stormNm * 60);
+        setEvent(st, `LANDED ${Math.round(st.touchdownKt)} KT — RUNWAY SAVED`);
+        setRadio(st, 'Mara Voss', 'Down and rolling. The runway survives another hour.');
+      } else {
+        st.phase = 'crashed';
+        setEvent(st, st.touchdownKt > 96 ? 'TOO FAST — GEAR COLLAPSED IN THE MUD' : 'SHORT OF THE STRIP');
+      }
+    }
   }
-  if (f.time > f.sortie.deadline + 45) { f.state = 'dry'; f.lastEvent = 'OUT OF DAYLIGHT — VESPER OWNS THE SKY'; }
-  return f;
+  if (st.altFt <= 2 && st.phase !== 'final' && st.phase !== 'landed') {
+    st.phase = 'crashed'; setEvent(st, 'DITCHED IN THE SABLE REACH');
+  }
+  return st;
 }
 
-// The autopilot: a disciplined bush pilot. Aims at the next gate (or the
-// strip), banks proportionally, holds altitude with pitch, manages speed
-// with throttle, and glides the final below the 96 kt limit.
-export function autopilotInput(f) {
-  const gate = f.course.gates[f.gateIndex];
-  let tx, ty, tAlt, tSpeed;
-  if (gate) {
-    tx = gate.x; ty = gate.y; tAlt = gate.alt; tSpeed = f.plane.cruise;
-    // Anticipate the next gate when close, so turns start early.
-    const next = f.course.gates[f.gateIndex + 1];
-    const dGate = Math.hypot(gate.x - f.x, gate.y - f.y);
-    if (next && dGate < 420) {
-      const blend = (420 - dGate) / 420 * 0.45;
-      tx += (next.x - tx) * blend; ty += (next.y - ty) * blend;
-      tAlt += (next.alt - tAlt) * blend;
-    }
+function missGate(st) {
+  st.gatesMissed++; st.combo = 0;
+  setEvent(st, `GATE ${st.gateIndex + 1} MISSED — VESPER KEEPS THE GROUND`);
+  setRadio(st, 'Mara Voss', 'Missed. Vesper keeps that ground. Next gate, pilot.');
+  st.gateIndex++;
+  if (st.gateIndex >= st.route.gates.length) st.phase = 'approach';
+}
+
+// Autopilot: pure pursuit of gate / approach / touchdown with a glide
+// slope on final. Used by tests and by the screenshot flights.
+export function autopilotInput(st) {
+  let tx, ty, targetAlt, targetSpeed;
+  if (st.phase === 'gates') {
+    const g = st.route.gates[st.gateIndex];
+    tx = g.x; ty = g.y; targetAlt = g.altFt; targetSpeed = st.plane.cruise;
+  } else if (st.phase === 'approach') {
+    tx = st.route.approach.x; ty = st.route.approach.y;
+    targetAlt = st.route.approach.altFt; targetSpeed = st.plane.cruise * 0.60;
   } else {
-    const rw = f.course.runway;
-    const dist = Math.hypot(rw.x - f.x, rw.y - f.y);
-    // Aim at a point short of the threshold until lined up, then the strip.
-    // Pure pursuit on the extended centreline: aim 700 m ahead of the
-    // plane's own projection, so the nose settles onto the strip heading.
-    const relX = f.x - rw.x, relY = f.y - rw.y;
-    const along = relX * Math.cos(rw.heading) + relY * Math.sin(rw.heading);
-    const aimAlong = Math.max(along + 430, -1100);
-    tx = rw.x + Math.cos(rw.heading) * aimAlong;
-    ty = rw.y + Math.sin(rw.heading) * aimAlong;
-    // Glide slope keyed to distance-to-threshold along the strip, so it
-    // reaches the grass before the centre and never climbs away past it.
-    tAlt = clamp((-along - 40) * 0.13, 0, 300);
-    tSpeed = dist > 1600 ? f.plane.cruise * 0.85 : 40; // ~78 kt on final
+    const d0 = Math.hypot(st.route.touchdown.x - st.x, st.route.touchdown.y - st.y);
+    // Aim through the touchdown point so the nose never flips abeam it.
+    const through = d0 < 800 ? 900 : 0;
+    tx = st.route.touchdown.x + Math.cos(st.route.stripHeading) * through;
+    ty = st.route.touchdown.y + Math.sin(st.route.stripHeading) * through;
+    targetAlt = clamp((d0 - 180) * 0.26, 0, 850);
+    targetSpeed = 28; // ~66 kt, safely under the 96 kt grass limit
   }
-  const wantHeading = Math.atan2(ty - f.y, tx - f.x);
-  const err = angleWrap(wantHeading - f.heading);
-  const bankTarget = clamp(err * 1.9, -1, 1);
-  const altErr = tAlt - f.alt;
-  let pitchTarget = clamp(altErr / (gate ? 90 : 52), -1, 1);
-  if (f.speed < f.stallSpeed + 6) pitchTarget = Math.min(pitchTarget, -0.35);
-  const speedErr = tSpeed - f.speed;
-  // Feedforward: throttle that holds tSpeed against drag + climb, then trim.
-  const dragAtTarget = 0.0038 * tSpeed * tSpeed;
-  const climbLoad = 9.81 * Math.sin(clamp((tAlt - f.alt) / 90, -1, 1) * 0.3);
-  const throttleWanted = clamp((dragAtTarget + climbLoad) / 15.5, 0.05, 1);
-  const throttleDelta = clamp((throttleWanted - f.throttle) * 3 + speedErr * 0.05, -1.6, 1.6);
-  return { bankTarget, pitchTarget, throttleDelta };
+  const desired = Math.atan2(ty - st.y, tx - st.x);
+  const err = angleWrap(desired - st.heading);
+  const bank = clamp(err * 2.7, -1, 1);
+  const altErr = targetAlt - st.altFt;
+  let pitch = clamp(altErr / 300, -1, 1);
+  if (st.phase === 'final') pitch = clamp(altErr / 180, -1, 0.4);
+  const throttle = clamp((targetSpeed - st.speed) / 9, -1, 1);
+  return { bank, pitch, throttle };
 }
 
-export function flyAutopilot(sortieIndex, seed, aircraftIndex = 0, maxSeconds = 400) {
-  const f = newFlight(sortieIndex, seed, aircraftIndex);
+export function flyAutopilot(sortieIndex, aircraftIndex, maxSec = 420, stopWhen = null) {
+  const st = createSortieState(sortieIndex, aircraftIndex);
   const dt = 1 / 30;
-  while (f.state === 'flying' && f.time < maxSeconds) {
-    stepFlight(f, autopilotInput(f), dt);
+  while (st.time < maxSec && st.phase !== 'landed' && st.phase !== 'crashed') {
+    stepFlight(st, autopilotInput(st), dt);
+    if (stopWhen && stopWhen(st)) break;
   }
-  return f;
+  return st;
 }
